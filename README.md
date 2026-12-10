@@ -73,6 +73,16 @@ MuJoCo, отображение суставов и параметры текущ
 ограничения, пути и восстановление моделей описаны в
 [`docs/volodka_model_migration.md`](docs/volodka_model_migration.md).
 
+Чтобы сразу открыть видео «Приседание» с повтором и окном MuJoCo, запустите
+из корня проекта:
+
+```powershell
+.\.venv\Scripts\python.exe -m robot_human_interface --video dvids_stationary_squat --loop --viewer
+```
+
+На Ubuntu используйте `./.venv/bin/python` с теми же аргументами.
+Поза калибруется в начале видео, первый присед начинается примерно на 11-й секунде.
+
 ### Что появилось в исследовательском UI
 
 - Верхний баннер явно различает `DEMO`, устаревший кадр, ошибку, `ARMED` и

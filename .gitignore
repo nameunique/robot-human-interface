@@ -10,3 +10,13 @@ dist/
 *.egg-info/
 logs/*.log
 artifacts/runtime/
+
+# Local exports, research drafts, and temporary files
+/artifacts/chat-export/
+/artifacts/research/
+/tmp/
+
+# Local tools for building those exports and drafts
+/tools/chat_transfer/
+/tools/build_dissertation_topic_assessment.py
+/tools/build_research_gap_docx.py

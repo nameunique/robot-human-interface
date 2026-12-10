@@ -218,12 +218,17 @@ class SourcePanel(QFrame):
     def _populate(self, widget: QListWidget, sources: Iterable[SourceItem]) -> None:
         widget.clear()
         for source in sources:
-            item = QListWidgetItem()
-            item.setData(Qt.ItemDataRole.UserRole, source)
-            card = SourceCardWidget(source)
-            item.setSizeHint(card.sizeHint())
-            widget.addItem(item)
-            widget.setItemWidget(item, card)
+            self._append_file_item(widget, source)
+
+    @staticmethod
+    def _append_file_item(widget: QListWidget, source: SourceItem) -> QListWidgetItem:
+        item = QListWidgetItem()
+        item.setData(Qt.ItemDataRole.UserRole, source)
+        card = SourceCardWidget(source)
+        item.setSizeHint(card.sizeHint())
+        widget.addItem(item)
+        widget.setItemWidget(item, card)
+        return item
 
     def refresh_references(self) -> None:
         sources = self.locator.stock_videos()
@@ -268,6 +273,26 @@ class SourcePanel(QFrame):
         self.reference_list.setCurrentItem(item)
         self._select_item(self.reference_list, item)
         return self._current
+
+    def select_file_source(self, source: SourceItem) -> None:
+        """Select a startup file and display it in the appropriate list."""
+        if source.path is None or source.kind not in {"reference", "user"}:
+            raise ValueError("a reference or user video is required")
+        is_reference = source.kind == "reference"
+        owner = self.reference_list if is_reference else self.user_list
+        for row in range(owner.count()):
+            item = owner.item(row)
+            listed = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(listed, SourceItem) and listed.source_id == source.source_id:
+                item.setData(Qt.ItemDataRole.UserRole, source)
+                break
+        else:
+            item = self._append_file_item(owner, source)
+            self.probe_requested.emit(source)
+        self.tabs.setCurrentIndex(0 if is_reference else 1)
+        owner.setCurrentItem(item)
+        owner.scrollToItem(item)
+        self._select_item(owner, item)
 
     def _select_item(self, owner: QListWidget, item: QListWidgetItem) -> None:
         source = item.data(Qt.ItemDataRole.UserRole)
