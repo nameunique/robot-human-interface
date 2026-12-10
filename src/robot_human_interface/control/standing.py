@@ -9,16 +9,19 @@ It does not modify a simulator base pose, apply external forces, or use a weld.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import pi
+from math import acos, atan2, cos, pi
 from numbers import Real
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Iterable, Mapping, Sequence
 
 import numpy as np
 import yaml
 from numpy.typing import NDArray
 
 from robot_human_interface.skeleton import JOINT_NAMES, RobotJointCommand
+
+if TYPE_CHECKING:
+    from mujoco import MjModel
 
 
 FloatArray = NDArray[np.float64]
@@ -32,6 +35,7 @@ HIP_PITCH_INDICES = np.asarray((10, 11), dtype=np.int64)
 KNEE_INDICES = np.asarray((12, 13), dtype=np.int64)
 ANKLE_PITCH_INDICES = np.asarray((14, 15), dtype=np.int64)
 ANKLE_ROLL_INDICES = np.asarray((16, 17), dtype=np.int64)
+SAGITTAL_LEG_INDICES = np.asarray((10, 11, 12, 13, 14, 15), dtype=np.int64)
 SHOULDER_PITCH_INDICES = np.asarray((0, 1), dtype=np.int64)
 _BALANCE_SECTIONS = {
     "standing_balance",
@@ -81,6 +85,7 @@ class StandingBalanceConfig:
     capture_support_point_filter_time_constant_s: float = 0.04
     max_inverse_crouch_amplitude_rad: float = 6.0 * pi / 180.0
     squat_max_depth_rad: float = 30.0 * pi / 180.0
+    squat_travel_m: float = 0.0
     squat_input_gain: float = 1.0
     squat_hip_shape: float = 5.0 / 3.0
     squat_ankle_shape: float = -2.0 / 3.0
@@ -125,6 +130,12 @@ class StandingBalanceConfig:
         )
         if self.capture_recovery_direction not in (-1.0, 1.0):
             raise ValueError("capture_recovery_direction must be -1 or +1")
+        if not np.isfinite(self.squat_travel_m) or self.squat_travel_m < 0.0:
+            raise ValueError("squat_travel_m must be finite and non-negative")
+        if self.squat_travel_m and (
+            self.squat_hip_shape != 0.5 or self.squat_ankle_shape != 0.5
+        ):
+            raise ValueError("metric CAD squat requires symmetric hip/ankle coefficients")
         if not 0.0 <= self.lower_body_imitation_scale <= 1.0:
             raise ValueError("lower_body_imitation_scale must be within [0, 1]")
         if not 0.0 <= self.transverse_lower_body_imitation_scale <= 1.0:
@@ -378,9 +389,12 @@ class BalancedJointCommand(RobotJointCommand):
     capture_recovery_positions_rad: FloatArray | None = field(
         default=None, kw_only=True
     )
+    squat_slew_active: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         RobotJointCommand.__post_init__(self)
+        if type(self.squat_slew_active) is not bool:
+            raise ValueError("squat_slew_active must be a boolean")
         pose_reference = np.asarray(
             self.pose_reference_positions_rad, dtype=np.float64
         )
@@ -469,6 +483,47 @@ def _projected_gravity_angles(quaternion_wxyz: Sequence[float]) -> tuple[float, 
     return roll, pitch, tilt
 
 
+@dataclass(frozen=True, slots=True)
+class _CadSquatGeometry:
+    """Volodka's equal-length sagittal links, referenced to the CAD home pose."""
+
+    leg_span_m: float
+    neutral_half_bend_rad: float
+
+    @classmethod
+    def from_model(cls, model: MjModel) -> "_CadSquatGeometry":
+        chains: list[tuple[float, float]] = []
+        for side in ("rl", "ll"):
+            knee = model.body(f"shin_{side}")
+            ankle = model.body(f"motors_feet_{side}")
+            thigh_m = float(np.linalg.norm(knee.pos))
+            shank_m = float(np.linalg.norm(ankle.pos))
+            if thigh_m <= 0.0 or not np.allclose(
+                (knee.pos, ankle.pos), ((thigh_m, 0.0, 0.0), (shank_m, 0.0, 0.0))
+            ) or not np.isclose(thigh_m, shank_m):
+                raise ValueError("metric CAD squat requires equal sagittal thigh and shank links")
+            if not np.allclose(knee.quat[[0, 3]], 0.0, atol=1e-5):
+                raise ValueError("unexpected knee frame for the CAD squat geometry")
+            # The knee body frame combines a half turn about X with the
+            # nominal flexion. Its relative quaternion encodes half that flexion.
+            half_bend = atan2(abs(float(knee.quat[2])), abs(float(knee.quat[1])))
+            chains.append((thigh_m + shank_m, half_bend))
+        if not np.allclose(*chains):
+            raise ValueError("metric CAD squat requires matching left and right leg geometry")
+        return cls(*chains[0])
+
+    def knee_delta(self, depth_m: float) -> float:
+        if depth_m <= 0.0:
+            return 0.0
+        alpha = self.neutral_half_bend_rad
+        cosine = cos(alpha) - depth_m / self.leg_span_m
+        if not -1.0 <= cosine <= 1.0:
+            raise ValueError("squat_travel_m exceeds the CAD leg's geometric range")
+        # Use the forward-knee solution. The rate-limited planner crosses
+        # continuously from the native home branch and back on release.
+        return 2.0 * (alpha + acos(cosine))
+
+
 class StandingBalanceController:
     """Project a human reference into a safe double-support motor command."""
 
@@ -478,6 +533,8 @@ class StandingBalanceController:
         lower_limits_rad: Sequence[float],
         upper_limits_rad: Sequence[float],
         config: StandingBalanceConfig | None = None,
+        *,
+        squat_geometry: _CadSquatGeometry | None = None,
     ) -> None:
         self.config = config or StandingBalanceConfig()
         self._home = self._vector(home_positions_rad, "home_positions_rad")
@@ -487,6 +544,15 @@ class StandingBalanceController:
             raise ValueError("every lower motor limit must be below its upper limit")
         if np.any(self._home < self._lower) or np.any(self._home > self._upper):
             raise ValueError("home motor angles must lie inside configured limits")
+        self._squat_geometry = squat_geometry
+        if self.config.squat_travel_m and squat_geometry is None:
+            raise ValueError("metric CAD squat requires the compiled CAD model")
+        if (
+            squat_geometry is not None
+            and squat_geometry.knee_delta(self.config.squat_travel_m)
+            > self.config.squat_max_depth_rad
+        ):
+            raise ValueError("metric CAD squat exceeds the configured knee-depth limit")
         maximum_squat_delta = np.asarray(
             (
                 self.config.squat_hip_shape * self.config.squat_max_depth_rad,
@@ -559,11 +625,15 @@ class StandingBalanceController:
         simulation: object,
         config: StandingBalanceConfig | None = None,
     ) -> "StandingBalanceController":
+        squat_geometry = None
+        if config is not None and config.squat_travel_m > 0.0:
+            squat_geometry = _CadSquatGeometry.from_model(getattr(simulation, "model"))
         return cls(
             getattr(simulation, "home_positions_rad"),
             getattr(simulation, "lower_limits_rad"),
             getattr(simulation, "upper_limits_rad"),
             config,
+            squat_geometry=squat_geometry,
         )
 
     def reset(self) -> None:
@@ -1128,6 +1198,11 @@ class StandingBalanceController:
             * squat_depth_ratio
             * self.config.squat_max_depth_rad
         )
+        if self._squat_geometry is not None:
+            requested_squat_depth_rad = self._squat_geometry.knee_delta(
+                self.config.squat_travel_m
+                * min(1.0, self.config.squat_input_gain * squat_depth_ratio)
+            )
         squat_authorized, squat_ready_for_support, squat_block_reason = (
             self._update_squat_planner(
                 state,
@@ -1383,6 +1458,10 @@ class StandingBalanceController:
 
         if self.config.enabled:
             maximum_change = self._rate_limits * dt_s
+            if squat_cycle_active and self._squat_geometry is not None:
+                maximum_change[SAGITTAL_LEG_INDICES] = (
+                    self.config.squat_max_speed_rad_s * dt_s
+                )
             safe = self._last_output + np.clip(
                 desired - self._last_output, -maximum_change, maximum_change
             )
@@ -1441,4 +1520,5 @@ class StandingBalanceController:
             reference.stale,
             pose_reference_positions_rad=pose_reference,
             capture_recovery_positions_rad=deployed_capture_recovery_positions,
+            squat_slew_active=squat_cycle_active and self._squat_geometry is not None,
         )

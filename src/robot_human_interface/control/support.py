@@ -27,6 +27,8 @@ from numpy.typing import NDArray
 
 from robot_human_interface.skeleton import JOINT_NAMES, RobotJointCommand
 
+from .standing import BalancedJointCommand, SAGITTAL_LEG_INDICES
+
 
 FloatArray = NDArray[np.float64]
 UPPER_BODY_INDICES = np.asarray((0, 1, 2, 3, 4, 5, 18, 19), dtype=np.int64)
@@ -92,6 +94,7 @@ class SupportControlConfig:
     single_support_upper_body_scale: float = 0.15
     upper_body_rate_limit_rad_s: float = 2.5
     lower_body_rate_limit_rad_s: float = 1.2
+    squat_sagittal_rate_limit_rad_s: float = 0.0
     cancel_on_stale_reference: bool = True
     motion_profile: str = "unity_legacy"
 
@@ -117,6 +120,13 @@ class SupportControlConfig:
             ),
             section="support_control",
         )
+        if (
+            not np.isfinite(self.squat_sagittal_rate_limit_rad_s)
+            or self.squat_sagittal_rate_limit_rad_s < 0.0
+        ):
+            raise ValueError("squat_sagittal_rate_limit_rad_s must be finite and non-negative")
+        if self.squat_sagittal_rate_limit_rad_s and self.motion_profile != "volodka_cad":
+            raise ValueError("a separate squat sagittal rate requires the Volodka CAD profile")
         durations = (
             self.shift_duration_s,
             self.load_confirm_duration_s,
@@ -1101,6 +1111,15 @@ class SupportStateMachine:
             safe = desired_safe
         else:
             maximum_change = self._rate_limits * dt_s
+            if (
+                self._phase is SupportPhase.DOUBLE_SUPPORT
+                and self.config.squat_sagittal_rate_limit_rad_s > 0.0
+                and isinstance(reference, BalancedJointCommand)
+                and reference.squat_slew_active
+            ):
+                maximum_change[SAGITTAL_LEG_INDICES] = (
+                    self.config.squat_sagittal_rate_limit_rad_s * dt_s
+                )
             safe = self._last_output_rad + np.clip(
                 desired_safe - self._last_output_rad,
                 -maximum_change,

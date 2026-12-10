@@ -15,11 +15,14 @@ standing_balance:
   capture_minimum_com_height_m: 0.06
   capture_recovery_max_rad: 0.15
   max_inverse_crouch_amplitude_rad: 0.08
-  # Equal 80 mm thigh/shin: symmetric angle manifold keeps soles parallel.
-  squat_max_depth_rad: 0.70
+  # The equal 80 mm thigh/shin move through the forward-knee branch.
+  # 40 mm is the nominal base drop, with the knee coordinate still capped.
+  squat_travel_m: 0.040
+  squat_max_depth_rad: 1.80
   squat_hip_shape: 0.5
   squat_ankle_shape: 0.5
   squat_arm_shoulder_pitch_rad: 1.4782397712323851
+  squat_arm_full_extension_depth_rad: 1.15
   squat_arm_elbow_rad: 0.2617993877991494
   squat_arm_wrist_rad: 0.2617993877991494
   squat_arm_to_ankle_gain: 0.0
@@ -29,7 +32,8 @@ standing_balance:
   squat_max_absolute_capture_offset_x_m: 0.055
   squat_max_absolute_capture_offset_y_m: 0.060
   squat_neutral_max_base_speed_m_s: 0.04
-  squat_max_speed_rad_s: 0.45
+  squat_max_speed_rad_s: 3.0
+  squat_max_acceleration_rad_s2: 12.0
   upper_body_rate_limit_rad_s: 1.5
   lower_body_rate_limit_rad_s: 0.8
   lower_body_imitation_scale: 0.3
@@ -58,3 +62,4 @@ support_control:
   min_touchdown_total_force_n: 20.0
   upper_body_rate_limit_rad_s: 1.5
   lower_body_rate_limit_rad_s: 0.8
+  squat_sagittal_rate_limit_rad_s: 3.0
